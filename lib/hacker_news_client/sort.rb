@@ -12,12 +12,12 @@ module ::HackerNewsClient
         (
           SELECT NULLIF(post_custom_fields.value, '')::bigint
           FROM post_custom_fields
-          WHERE post_custom_fields.post_id = posts.id
+          WHERE post_custom_fields.post_id = %{posts_table}.id
             AND post_custom_fields.name = 'hn_rank'
           LIMIT 1
         ),
         2147483647
-      ) ASC, post_number ASC
+      ) ASC, %{posts_table}.post_number ASC
     SQL
 
     UNRANKED = 2_147_483_647
@@ -53,17 +53,26 @@ module ::HackerNewsClient
         algorithm == ::HackerNewsClient::Sort::HN_RANK || super
       end
 
-      def sql_order_expression(algorithm)
+      def sql_order_expression(algorithm, posts_table: "posts")
         if algorithm == ::HackerNewsClient::Sort::HN_RANK
-          return ::HackerNewsClient::Sort::HN_RANK_SQL
+          return(
+            format(
+              ::HackerNewsClient::Sort::HN_RANK_SQL,
+              posts_table: posts_table
+            )
+          )
         end
         super
       end
 
-      def sort_in_memory(posts, algorithm)
+      def sort_in_memory(posts, algorithm, hot_scores: nil)
         if algorithm == ::HackerNewsClient::Sort::HN_RANK
           ::HackerNewsClient::Sort.preload_ranks(posts)
-          return posts.sort_by { |p| [::HackerNewsClient::Sort.rank_for(p), p.post_number] }
+          return(
+            posts.sort_by do |p|
+              [::HackerNewsClient::Sort.rank_for(p), p.post_number]
+            end
+          )
         end
         super
       end
