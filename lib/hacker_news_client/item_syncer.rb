@@ -2,9 +2,30 @@
 
 module ::HackerNewsClient
   class ItemSyncer
-    def initialize(item, firebase: FirebaseClient.new)
+    SKIPPED_KEY_PREFIX = "hacker_news_client:skipped_item:"
+    DELETED_SKIP_TTL = 7.days
+    DEAD_OR_BLANK_SKIP_TTL = 6.hours
+
+    def self.mark_skipped!(hn_id, ttl:)
+      return if hn_id.blank?
+      Discourse.redis.set("#{SKIPPED_KEY_PREFIX}#{hn_id}", "1", ex: ttl.to_i)
+    end
+
+    def self.skipped_ids(hn_ids)
+      ids = Array(hn_ids).map(&:to_s).uniq
+      return Set.new if ids.empty?
+
+      keys = ids.map { |id| "#{SKIPPED_KEY_PREFIX}#{id}" }
+      values = Discourse.redis.mget(*keys)
+      skipped = Set.new
+      ids.each_with_index { |id, idx| skipped << id if values[idx].present? }
+      skipped
+    end
+
+    def initialize(item, firebase: FirebaseClient.new, rank: nil)
       @item = item
       @firebase = firebase
+      @rank = rank
     end
 
     def sync!
@@ -13,7 +34,8 @@ module ::HackerNewsClient
       return nil unless hn_id
 
       if @item["deleted"] || @item["dead"]
-        soft_delete(hn_id)
+        ttl = @item["deleted"] ? DELETED_SKIP_TTL : DEAD_OR_BLANK_SKIP_TTL
+        soft_delete(hn_id, skip_ttl: ttl)
         return nil
       end
 
@@ -27,9 +49,13 @@ module ::HackerNewsClient
 
     private
 
-    def soft_delete(hn_id)
+    def soft_delete(hn_id, skip_ttl:)
       post = Lookup.post_for(hn_id)
-      return unless post && !post.trashed?
+      unless post
+        self.class.mark_skipped!(hn_id, ttl: skip_ttl)
+        return
+      end
+      return if post.trashed?
 
       PostDestroyer.new(Discourse.system_user, post, context: "Hacker News item deleted").destroy
       Rails.logger.info("HackerNewsClient: soft-deleted post_id=#{post.id} for HN #{hn_id}")
@@ -51,11 +77,7 @@ module ::HackerNewsClient
         return
       end
 
-      if post
-        update_existing(post)
-      else
-        create_new
-      end
+      post ? update_existing(post) : create_new
 
       enqueue_unseen_kids(@item["kids"])
     end
@@ -79,7 +101,6 @@ module ::HackerNewsClient
 
     def create_new
       hn_id = @item["id"]
-      return if Lookup.post_for(hn_id)
 
       DistributedMutex.synchronize("hacker_news_client:item:#{hn_id}", validity: 5.minutes) do
         return if Lookup.post_for(hn_id)
@@ -105,24 +126,23 @@ module ::HackerNewsClient
         return
       end
 
-      author = UserImporter.find_or_create_for_hn(@item["by"])
       raw = HtmlToMarkdown.new(@item["text"].to_s).to_markdown
       if raw.blank?
+        self.class.mark_skipped!(@item["id"], ttl: DEAD_OR_BLANK_SKIP_TTL)
         Rails.logger.debug("HackerNewsClient: skipped HN #{@item["id"]} with blank text")
         return
       end
 
-      created_at = @item["time"] ? Time.at(@item["time"].to_i) : Time.now
-
-      fb_parent = @firebase.item(parent_id)
-      kids = fb_parent && Array(fb_parent["kids"])
-      rank = kids ? kids.index(@item["id"]) : nil
+      rank = resolve_rank(parent_id)
       if rank.nil?
         Rails.logger.debug(
           "HackerNewsClient: skipped HN #{@item["id"]}; could not resolve rank under parent #{parent_id}",
         )
         return
       end
+
+      author = UserImporter.find_or_create_for_hn(@item["by"])
+      created_at = @item["time"] ? Time.at(@item["time"].to_i) : Time.now
 
       creator =
         PostCreator.new(
@@ -146,20 +166,50 @@ module ::HackerNewsClient
         return
       end
 
-      # import_mode skips PostCreator's job enqueue, so links in the comment
-      # body are never oneboxed. Trigger post-processing explicitly.
-      post.trigger_post_process(new_post: true)
+      # import_mode skips PostCreator's job enqueue, so trigger post-processing
+      # explicitly only when the cooked body actually has a onebox candidate.
+      post.trigger_post_process(new_post: true) if needs_post_process?(post)
 
       Rails.logger.info(
         "HackerNewsClient: created post_id=#{post.id} for HN #{@item["id"]} parent_hn_id=#{parent_id} rank=#{rank}",
       )
     end
 
+    def resolve_rank(parent_id)
+      return @rank.to_i unless @rank.nil?
+
+      fb_parent = @firebase.item(parent_id)
+      kids = fb_parent && Array(fb_parent["kids"])
+      kids ? kids.index(@item["id"]) : nil
+    end
+
+    def needs_post_process?(post)
+      cooked = post.cooked
+      return false if cooked.blank?
+
+      cooked.include?(Oneboxer::ONEBOX_CSS_CLASS) ||
+        cooked.include?(Oneboxer::INLINE_ONEBOX_LOADING_CSS_CLASS)
+    end
+
     def enqueue_unseen_kids(kids)
+      kid_ids = Array(kids)
+      return if kid_ids.empty?
+
+      seen = PostCustomField.where(name: "hn_id", value: kid_ids.map(&:to_s)).pluck(:value).to_set
+
+      unseen = []
+      kid_ids.each_with_index do |kid_id, rank|
+        next if seen.include?(kid_id.to_s)
+        unseen << [kid_id, rank]
+      end
+      return if unseen.empty?
+
+      skipped = self.class.skipped_ids(unseen.map(&:first))
+
       enqueued_count = 0
-      Array(kids).each do |kid_id|
-        next if Lookup.post_for(kid_id)
-        Jobs.enqueue(::Jobs::HackerNewsClient::SyncItem, hn_id: kid_id)
+      unseen.each do |kid_id, rank|
+        next if skipped.include?(kid_id.to_s)
+        Jobs.enqueue(::Jobs::HackerNewsClient::SyncItem, hn_id: kid_id, rank: rank)
         enqueued_count += 1
       end
       if enqueued_count > 0

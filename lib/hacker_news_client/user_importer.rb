@@ -4,12 +4,15 @@ module ::HackerNewsClient
   module UserImporter
     module_function
 
-    def find_or_create_for_hn(hn_username)
-      Lookup.user_for_hn_username(hn_username) ||
-        DistributedMutex.synchronize(
-          "hacker_news_client:user:#{hn_username}",
-          validity: 5.minutes,
-        ) { Lookup.user_for_hn_username(hn_username) || create_staged(hn_username, hn_username) }
+    def find_or_create_for_hn(hn_username, check_before_lock: true)
+      if check_before_lock
+        existing = Lookup.user_for_hn_username(hn_username)
+        return existing if existing
+      end
+
+      DistributedMutex.synchronize("hacker_news_client:user:#{hn_username}", validity: 5.minutes) do
+        Lookup.user_for_hn_username(hn_username) || create_staged(hn_username, hn_username)
+      end
     end
 
     def create_staged(hn_username, name)

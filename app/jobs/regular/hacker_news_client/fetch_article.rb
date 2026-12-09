@@ -3,6 +3,8 @@
 module ::Jobs
   module HackerNewsClient
     class FetchArticle < ::Jobs::Base
+      sidekiq_options queue: "low"
+
       def execute(args)
         return unless SiteSetting.hacker_news_client_enabled
         return unless SiteSetting.hacker_news_client_fetch_articles

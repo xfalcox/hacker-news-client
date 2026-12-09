@@ -3,6 +3,8 @@
 module ::Jobs
   module HackerNewsClient
     class ImportStory < ::Jobs::Base
+      sidekiq_options queue: "low"
+
       def execute(args)
         return unless SiteSetting.hacker_news_client_enabled
 

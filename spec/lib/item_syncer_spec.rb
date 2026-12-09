@@ -117,7 +117,65 @@ RSpec.describe ::HackerNewsClient::ItemSyncer do
     parent_post = ::HackerNewsClient::Lookup.post_for(201)
     expect(new_post.reply_to_post_number).to eq(parent_post.post_number)
     expect(new_post.raw).to include("fresh reply")
+    expect(Jobs::ProcessPost.jobs.map { |j| j["args"].first["post_id"] }).not_to include(
+      new_post.id,
+    )
+  end
+
+  it "enqueues post-processing when a new comment contains a oneboxable URL" do
+    import_story_with_one_comment
+
+    new_item = {
+      "id" => 203,
+      "type" => "comment",
+      "by" => "bob",
+      "parent" => 201,
+      "text" => "<p>https://example.com/linked</p>",
+      "time" => 1_600_000_200,
+    }
+
+    expect { described_class.new(new_item, rank: 0).sync! }.to change { Post.count }.by(1)
+
+    new_post = ::HackerNewsClient::Lookup.post_for(203)
     expect(Jobs::ProcessPost.jobs.map { |j| j["args"].first["post_id"] }).to include(new_post.id)
+  end
+
+  it "uses the provided rank without fetching the parent from Firebase" do
+    import_story_with_one_comment
+
+    new_item = {
+      "id" => 204,
+      "type" => "comment",
+      "by" => "bob",
+      "parent" => 201,
+      "text" => "<p>ranked reply</p>",
+      "time" => 1_600_000_200,
+    }
+
+    expect { described_class.new(new_item, rank: 3).sync! }.to change { Post.count }.by(1)
+
+    new_post = ::HackerNewsClient::Lookup.post_for(204)
+    expect(new_post.custom_fields["hn_rank"]).to eq(3)
+  end
+
+  it "batches unseen kid lookups, passes rank, and skips cached dead/deleted kids" do
+    import_story_with_one_comment
+    described_class.new({ "id" => 299, "type" => "comment", "dead" => true }).sync!
+    Jobs::HackerNewsClient::SyncItem.jobs.clear
+
+    story_update = { "id" => story_hn_id, "type" => "story", "kids" => [201, 299, 205, 206] }
+
+    queries = track_sql_queries { described_class.new(story_update).sync! }
+
+    pcf_queries = queries.select { |q| q.include?("post_custom_fields") }
+    expect(pcf_queries.size).to eq(1)
+
+    enqueued =
+      Jobs::HackerNewsClient::SyncItem.jobs.map do |j|
+        args = j["args"].first
+        [args["hn_id"], args["rank"]]
+      end
+    expect(enqueued).to eq([[205, 2], [206, 3]])
   end
 
   it "rechecks for an existing post inside the creation mutex" do
@@ -128,11 +186,7 @@ RSpec.describe ::HackerNewsClient::ItemSyncer do
     existing_post.save_custom_fields
 
     allow(::HackerNewsClient::Lookup).to receive(:post_for).and_call_original
-    allow(::HackerNewsClient::Lookup).to receive(:post_for).with(202).and_return(
-      nil,
-      nil,
-      existing_post,
-    )
+    allow(::HackerNewsClient::Lookup).to receive(:post_for).with(202).and_return(nil, existing_post)
 
     new_item = {
       "id" => 202,
@@ -144,6 +198,27 @@ RSpec.describe ::HackerNewsClient::ItemSyncer do
     }
 
     expect { described_class.new(new_item).sync! }.not_to change { Post.count }
+  end
+
+  it "does not create a staged user when text is blank or rank cannot be resolved" do
+    import_story_with_one_comment
+
+    stub_request(:get, "https://hacker-news.firebaseio.com/v0/item/201.json").to_return(
+      status: 404,
+      body: "",
+    )
+
+    unranked_item = {
+      "id" => 202,
+      "type" => "comment",
+      "by" => "never_created_user",
+      "parent" => 201,
+      "text" => "<p>fresh reply</p>",
+      "time" => 1_600_000_200,
+    }
+
+    expect { described_class.new(unranked_item).sync! }.not_to change { User.count }
+    expect(::HackerNewsClient::Lookup.user_for_hn_username("never_created_user")).to be_nil
   end
 
   it "does not create a new comment when the parent rank cannot be resolved" do

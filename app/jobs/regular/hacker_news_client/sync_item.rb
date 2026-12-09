@@ -3,6 +3,8 @@
 module ::Jobs
   module HackerNewsClient
     class SyncItem < ::Jobs::Base
+      sidekiq_options queue: "low"
+
       def execute(args)
         return unless SiteSetting.hacker_news_client_enabled
 
@@ -13,7 +15,7 @@ module ::Jobs
         item = firebase.item(hn_id)
         return unless item
 
-        ::HackerNewsClient::ItemSyncer.new(item, firebase: firebase).sync!
+        ::HackerNewsClient::ItemSyncer.new(item, firebase: firebase, rank: args[:rank]).sync!
       end
     end
   end

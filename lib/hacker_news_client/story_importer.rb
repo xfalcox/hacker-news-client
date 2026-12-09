@@ -36,12 +36,14 @@ module ::HackerNewsClient
       end
 
       existing_topic = Lookup.topic_for(@hn_id)
+      users_cache = {}
       topic_post =
         if existing_topic
           stats[:existing_topic] += 1
           existing_topic.first_post
         else
           author = UserImporter.find_or_create_for_hn(story["by"])
+          users_cache[story["by"]] = author if story["by"].present?
           create_topic_post(story, author)
         end
       return nil unless topic_post
@@ -53,8 +55,13 @@ module ::HackerNewsClient
 
       tree = @algolia.item_tree(@hn_id) || {}
       kids = Array(story["kids"])
+      index = tree_index(tree)
 
-      import_children(topic_post, kids, tree_index(tree), stats)
+      existing_posts = preload_existing_posts(index.keys + kids)
+      author_names = index.values.filter_map { |n| n["author"].presence if n["text"].present? }
+      users_cache.merge!(preload_users(author_names - users_cache.keys))
+
+      import_children(topic_post, kids, index, existing_posts, users_cache, stats)
 
       # No synthetic likes during initial backfill: comments are created in HN's
       # ranked order and the nested-replies sort tiebreaks on post_number ASC,
@@ -101,9 +108,9 @@ module ::HackerNewsClient
         return nil
       end
 
-      # import_mode skips PostCreator's job enqueue, so the URL in the body is
-      # never oneboxed. Trigger post-processing explicitly to cook the onebox.
-      post.trigger_post_process(new_post: true)
+      # import_mode skips PostCreator's job enqueue, so trigger post-processing
+      # explicitly only when the cooked body actually has a onebox candidate.
+      post.trigger_post_process(new_post: true) if needs_post_process?(post)
 
       if story["url"].present?
         Jobs.enqueue(::Jobs::HackerNewsClient::FetchArticle, topic_id: post.topic_id)
@@ -139,39 +146,77 @@ module ::HackerNewsClient
       index
     end
 
+    def preload_existing_posts(hn_ids)
+      values = hn_ids.map(&:to_s).uniq
+      return {} if values.empty?
+
+      post_id_by_hn_id =
+        PostCustomField.where(name: "hn_id", value: values).pluck(:value, :post_id).to_h
+      return {} if post_id_by_hn_id.empty?
+
+      posts_by_id = Post.with_deleted.where(id: post_id_by_hn_id.values.uniq).index_by(&:id)
+      post_id_by_hn_id.each_with_object({}) do |(hn_id, post_id), map|
+        post = posts_by_id[post_id]
+        map[hn_id] = post if post
+      end
+    end
+
+    def preload_users(usernames)
+      names = usernames.compact.reject(&:blank?).uniq
+      return {} if names.empty?
+
+      user_id_by_hn_username =
+        UserCustomField.where(name: "hn_username", value: names).pluck(:value, :user_id).to_h
+      return {} if user_id_by_hn_username.empty?
+
+      users_by_id = User.where(id: user_id_by_hn_username.values.uniq).index_by(&:id)
+      user_id_by_hn_username.each_with_object({}) do |(hn_username, user_id), map|
+        user = users_by_id[user_id]
+        map[hn_username] = user if user
+      end
+    end
+
+    def resolve_user(hn_username, users_cache)
+      users_cache[hn_username] ||= UserImporter.find_or_create_for_hn(
+        hn_username,
+        check_before_lock: false,
+      )
+    end
+
     # Walk the comment tree top-down using Firebase `kids` arrays (which preserve
     # HN's ranked order), filling in body content from the Algolia tree index.
-    def import_children(parent_post, kids, index, stats)
+    def import_children(parent_post, kids, index, existing_posts, users_cache, stats)
       kids.each_with_index do |kid_id, rank|
         node = index[kid_id]
         unless node
-          next if Lookup.post_for(kid_id)
+          next if existing_posts.key?(kid_id.to_s)
 
           stats[:missing_algolia_children] += 1
           Rails.logger.info(
             "HackerNewsClient: enqueuing Firebase sync for HN #{kid_id} missing from Algolia tree",
           )
-          Jobs.enqueue(::Jobs::HackerNewsClient::SyncItem, hn_id: kid_id)
+          Jobs.enqueue(::Jobs::HackerNewsClient::SyncItem, hn_id: kid_id, rank: rank)
           next
         end
         if node["text"].blank? || node["author"].blank?
+          ItemSyncer.mark_skipped!(kid_id, ttl: ItemSyncer::DEAD_OR_BLANK_SKIP_TTL)
           stats[:skipped_comments] += 1
           next
         end
 
-        post = import_child(parent_post, node, kid_id, rank, stats)
+        post = import_child(parent_post, node, kid_id, rank, existing_posts, users_cache, stats)
         next unless post
 
         # Deeper levels follow Algolia's child order. HN's best-of ranking at
         # the top level is preserved via Firebase `kids`; recovering it for
         # every nested parent would cost one Firebase round-trip per node.
         grandkid_ids = Array(node["children"]).map { |c| c["id"] }
-        import_children(post, grandkid_ids, index, stats)
+        import_children(post, grandkid_ids, index, existing_posts, users_cache, stats)
       end
     end
 
-    def import_child(parent_post, node, hn_id, rank, stats)
-      existing_post = Lookup.post_for(hn_id)
+    def import_child(parent_post, node, hn_id, rank, existing_posts, users_cache, stats)
+      existing_post = existing_posts[hn_id.to_s]
       return nil if existing_post&.trashed?
       if existing_post
         stats[:existing_comments] += 1
@@ -180,23 +225,31 @@ module ::HackerNewsClient
 
       DistributedMutex.synchronize("hacker_news_client:item:#{hn_id}", validity: 5.minutes) do
         existing_post = Lookup.post_for(hn_id)
-        return nil if existing_post&.trashed?
         if existing_post
+          existing_posts[hn_id.to_s] = existing_post
+          return nil if existing_post.trashed?
           stats[:existing_comments] += 1
           return existing_post
         end
 
-        commenter = UserImporter.find_or_create_for_hn(node["author"])
-        post = create_comment(parent_post, commenter, node, hn_id, rank)
-        stats[:created_comments] += 1 if post
+        raw = HtmlToMarkdown.new(node["text"].to_s).to_markdown
+        if raw.blank?
+          ItemSyncer.mark_skipped!(hn_id, ttl: ItemSyncer::DEAD_OR_BLANK_SKIP_TTL)
+          stats[:skipped_comments] += 1
+          return nil
+        end
+
+        commenter = resolve_user(node["author"], users_cache)
+        post = create_comment(parent_post, commenter, raw, node, hn_id, rank)
+        if post
+          existing_posts[hn_id.to_s] = post
+          stats[:created_comments] += 1
+        end
         post
       end
     end
 
-    def create_comment(parent_post, user, node, hn_id, rank)
-      raw = HtmlToMarkdown.new(node["text"].to_s).to_markdown
-      return nil if raw.blank?
-
+    def create_comment(parent_post, user, raw, node, hn_id, rank)
       created_at = node["created_at_i"] ? Time.at(node["created_at_i"].to_i) : Time.now
 
       creator =
@@ -221,10 +274,18 @@ module ::HackerNewsClient
         return nil
       end
 
-      # import_mode skips PostCreator's job enqueue, so links in the comment
-      # body are never oneboxed. Trigger post-processing explicitly.
-      post.trigger_post_process(new_post: true)
+      # import_mode skips PostCreator's job enqueue, so trigger post-processing
+      # explicitly only when the cooked body actually has a onebox candidate.
+      post.trigger_post_process(new_post: true) if needs_post_process?(post)
       post
+    end
+
+    def needs_post_process?(post)
+      cooked = post.cooked
+      return false if cooked.blank?
+
+      cooked.include?(Oneboxer::ONEBOX_CSS_CLASS) ||
+        cooked.include?(Oneboxer::INLINE_ONEBOX_LOADING_CSS_CLASS)
     end
   end
 end
