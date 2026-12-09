@@ -8,6 +8,7 @@ module ::HackerNewsClient
   # previously scored by this module are zeroed back out.
   module HotScorer
     BASE_SCORE = 10_000_000.0
+    MIN_HN_SCORE = BASE_SCORE / 2.0
     RANKED_IDS_REDIS_KEY = "hacker_news_client:ranked_top_story_ids"
     RANKED_IDS_TTL = 1.hour
 
@@ -23,12 +24,16 @@ module ::HackerNewsClient
       []
     end
 
-    def apply!(ranked_hn_ids)
+    def apply!(ranked_hn_ids, hn_id_to_topic_id: nil)
       ranked_hn_ids = Array(ranked_hn_ids).map(&:to_s)
       return if ranked_hn_ids.empty?
 
-      hn_id_to_topic_id =
-        TopicCustomField.where(name: "hn_id", value: ranked_hn_ids).pluck(:value, :topic_id).to_h
+      hn_id_to_topic_id ||=
+        TopicCustomField
+          .joins(:topic)
+          .where(name: "hn_id", value: ranked_hn_ids)
+          .pluck(:value, :topic_id)
+          .to_h
 
       now = Time.zone.now
       pairs = []
@@ -38,10 +43,12 @@ module ::HackerNewsClient
         pairs << [topic_id.to_i, BASE_SCORE - rank]
       end
 
-      upsert_scores!(pairs, now) if pairs.present?
-      zero_orphans!(pairs.map(&:first), now)
+      upserted = pairs.present? ? upsert_scores!(pairs, now) : 0
+      zeroed = zero_orphans!(pairs.map(&:first), now)
 
-      TopicHotScore.recreate_hottest_topic_ids_cache
+      if upserted > 0 || zeroed > 0 || !Discourse.cache.exist?(TopicHotScore::CACHE_KEY)
+        TopicHotScore.recreate_hottest_topic_ids_cache
+      end
     end
 
     def upsert_scores!(pairs, now)
@@ -54,15 +61,16 @@ module ::HackerNewsClient
         FROM (VALUES #{values_sql}) AS v(topic_id, score)
         ON CONFLICT (topic_id) DO UPDATE
         SET score = EXCLUDED.score, updated_at = EXCLUDED.updated_at
+        WHERE topic_hot_scores.score IS DISTINCT FROM EXCLUDED.score
       SQL
     end
 
     def zero_orphans!(current_topic_ids, now)
       excluded = current_topic_ids.presence || [0]
-      DB.exec(<<~SQL, base: BASE_SCORE, ids: excluded, now: now)
+      DB.exec(<<~SQL, min_score: MIN_HN_SCORE, ids: excluded, now: now)
         UPDATE topic_hot_scores
         SET score = 0, updated_at = :now
-        WHERE score >= :base
+        WHERE score >= :min_score
           AND topic_id NOT IN (:ids)
       SQL
     end

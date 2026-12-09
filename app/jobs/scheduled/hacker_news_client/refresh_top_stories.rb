@@ -13,9 +13,20 @@ module ::Jobs
         limit = SiteSetting.hacker_news_client_top_stories_count
         ids = firebase.top_stories.first(limit)
 
+        existing_by_hn_id =
+          if ids.empty?
+            {}
+          else
+            TopicCustomField
+              .joins(:topic)
+              .where(name: "hn_id", value: ids.map(&:to_s))
+              .pluck(:value, :topic_id)
+              .to_h
+          end
+
         enqueued_count = 0
         ids.each do |hn_id|
-          next if ::HackerNewsClient::Lookup.topic_for(hn_id)
+          next if existing_by_hn_id.key?(hn_id.to_s)
           ::Jobs.enqueue(::Jobs::HackerNewsClient::ImportStory, hn_id: hn_id)
           enqueued_count += 1
         end
@@ -26,7 +37,7 @@ module ::Jobs
         end
 
         ::HackerNewsClient::HotScorer.remember_ranked(ids)
-        ::HackerNewsClient::HotScorer.apply!(ids)
+        ::HackerNewsClient::HotScorer.apply!(ids, hn_id_to_topic_id: existing_by_hn_id)
       end
     end
   end
