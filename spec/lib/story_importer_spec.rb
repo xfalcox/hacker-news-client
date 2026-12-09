@@ -342,6 +342,56 @@ RSpec.describe ::HackerNewsClient::StoryImporter do
     expect(::HackerNewsClient::ItemSyncer.skipped_ids([101])).to include("101")
   end
 
+  it "rewrites links to mirrored HN stories/comments in story text and comments while keeping the OP footer" do
+    prior_topic = Fabricate(:topic, title: "Prior Discussion")
+    prior_topic.custom_fields["hn_id"] = "777"
+    prior_topic.save_custom_fields
+    prior_comment = Fabricate(:post, topic: prior_topic, post_number: 2, reply_to_post_number: 1)
+    prior_comment.custom_fields["hn_id"] = "778"
+    prior_comment.save_custom_fields
+
+    stub_firebase_item(
+      hn_id,
+      {
+        "id" => hn_id,
+        "type" => "story",
+        "by" => "pg",
+        "title" => "Ask HN: follow-up",
+        "text" =>
+          '<p>Follow-up to <a href="https://news.ycombinator.com/item?id=777">https://news.ycombinator.com/item?id=777</a></p>',
+        "time" => 1_600_000_000,
+        "kids" => [101],
+      },
+    )
+    stub_algolia_tree(
+      hn_id,
+      {
+        "id" => hn_id,
+        "children" => [
+          {
+            "id" => 101,
+            "author" => "alice",
+            "text" =>
+              '<p>See <a href="https://news.ycombinator.com/item?id=778">https://news.ycombinator.com/item?id=778</a></p>',
+            "created_at_i" => 1_600_000_100,
+            "children" => [],
+          },
+        ],
+      },
+    )
+
+    op = described_class.new(hn_id).import!
+    comment = ::HackerNewsClient::Lookup.post_for(101)
+
+    expect(op.raw).to include("[#{prior_topic.relative_url}](#{prior_topic.relative_url})")
+    expect(op.raw).to include(
+      "[Discuss on Hacker News](https://news.ycombinator.com/item?id=#{hn_id})",
+    )
+    expect(comment.raw).to include(
+      "[#{prior_topic.relative_url(prior_comment.post_number)}](#{prior_topic.relative_url(prior_comment.post_number)})",
+    )
+  end
+
   it "repairs missing comments when the topic already exists" do
     existing_post = Fabricate(:post)
     existing_post.topic.custom_fields["hn_id"] = hn_id

@@ -37,6 +37,7 @@ module ::HackerNewsClient
 
       existing_topic = Lookup.topic_for(@hn_id)
       users_cache = {}
+      link_cache = {}
       topic_post =
         if existing_topic
           stats[:existing_topic] += 1
@@ -44,7 +45,7 @@ module ::HackerNewsClient
         else
           author = UserImporter.find_or_create_for_hn(story["by"])
           users_cache[story["by"]] = author if story["by"].present?
-          create_topic_post(story, author)
+          create_topic_post(story, author, link_cache: link_cache)
         end
       return nil unless topic_post
 
@@ -61,7 +62,7 @@ module ::HackerNewsClient
       author_names = index.values.filter_map { |n| n["author"].presence if n["text"].present? }
       users_cache.merge!(preload_users(author_names - users_cache.keys))
 
-      import_children(topic_post, kids, index, existing_posts, users_cache, stats)
+      import_children(topic_post, kids, index, existing_posts, users_cache, link_cache, stats)
 
       # No synthetic likes during initial backfill: comments are created in HN's
       # ranked order and the nested-replies sort tiebreaks on post_number ASC,
@@ -83,8 +84,8 @@ module ::HackerNewsClient
       topic_post
     end
 
-    def create_topic_post(story, author)
-      raw_body = build_story_body(story)
+    def create_topic_post(story, author, link_cache: nil)
+      raw_body = build_story_body(story, link_cache: link_cache)
 
       opts = {
         title: story["title"],
@@ -122,11 +123,12 @@ module ::HackerNewsClient
       post
     end
 
-    def build_story_body(story)
+    def build_story_body(story, link_cache: nil)
       parts = []
       parts << story["url"] if story["url"].present?
       if story["text"].present?
-        parts << HtmlToMarkdown.new(story["text"]).to_markdown
+        body_md = HtmlToMarkdown.new(story["text"]).to_markdown
+        parts << LinkRewriter.rewrite_markdown(body_md, cache: link_cache)
       elsif story["url"].present?
         parts << I18n.t("hacker_news_client.link_only_body")
       end
@@ -185,7 +187,7 @@ module ::HackerNewsClient
 
     # Walk the comment tree top-down using Firebase `kids` arrays (which preserve
     # HN's ranked order), filling in body content from the Algolia tree index.
-    def import_children(parent_post, kids, index, existing_posts, users_cache, stats)
+    def import_children(parent_post, kids, index, existing_posts, users_cache, link_cache, stats)
       kids.each_with_index do |kid_id, rank|
         node = index[kid_id]
         unless node
@@ -204,18 +206,28 @@ module ::HackerNewsClient
           next
         end
 
-        post = import_child(parent_post, node, kid_id, rank, existing_posts, users_cache, stats)
+        post =
+          import_child(
+            parent_post,
+            node,
+            kid_id,
+            rank,
+            existing_posts,
+            users_cache,
+            link_cache,
+            stats,
+          )
         next unless post
 
         # Deeper levels follow Algolia's child order. HN's best-of ranking at
         # the top level is preserved via Firebase `kids`; recovering it for
         # every nested parent would cost one Firebase round-trip per node.
         grandkid_ids = Array(node["children"]).map { |c| c["id"] }
-        import_children(post, grandkid_ids, index, existing_posts, users_cache, stats)
+        import_children(post, grandkid_ids, index, existing_posts, users_cache, link_cache, stats)
       end
     end
 
-    def import_child(parent_post, node, hn_id, rank, existing_posts, users_cache, stats)
+    def import_child(parent_post, node, hn_id, rank, existing_posts, users_cache, link_cache, stats)
       existing_post = existing_posts[hn_id.to_s]
       return nil if existing_post&.trashed?
       if existing_post
@@ -232,7 +244,11 @@ module ::HackerNewsClient
           return existing_post
         end
 
-        raw = HtmlToMarkdown.new(node["text"].to_s).to_markdown
+        raw =
+          LinkRewriter.rewrite_markdown(
+            HtmlToMarkdown.new(node["text"].to_s).to_markdown,
+            cache: link_cache,
+          )
         if raw.blank?
           ItemSyncer.mark_skipped!(hn_id, ttl: ItemSyncer::DEAD_OR_BLANK_SKIP_TTL)
           stats[:skipped_comments] += 1

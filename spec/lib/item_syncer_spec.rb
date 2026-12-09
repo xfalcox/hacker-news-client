@@ -158,6 +158,31 @@ RSpec.describe ::HackerNewsClient::ItemSyncer do
     expect(new_post.custom_fields["hn_rank"]).to eq(3)
   end
 
+  it "rewrites links to mirrored HN items in synced comments without causing spurious edits" do
+    import_story_with_one_comment
+    story_topic = ::HackerNewsClient::Lookup.topic_for(story_hn_id)
+    first_comment = ::HackerNewsClient::Lookup.post_for(201)
+
+    new_item = {
+      "id" => 207,
+      "type" => "comment",
+      "by" => "bob",
+      "parent" => 201,
+      "text" =>
+        '<p>Ref <a href="https://news.ycombinator.com/item?id=201">https://news.ycombinator.com/item?id=201</a></p>',
+      "time" => 1_600_000_200,
+    }
+
+    described_class.new(new_item, rank: 0).sync!
+
+    synced = ::HackerNewsClient::Lookup.post_for(207)
+    expected_url = story_topic.relative_url(first_comment.post_number)
+    expect(synced.raw).to include("[#{expected_url}](#{expected_url})")
+
+    # Re-syncing the unchanged HN item must not create a spurious revision.
+    expect { described_class.new(new_item).sync! }.not_to change { synced.reload.version }
+  end
+
   it "batches unseen kid lookups, passes rank, and skips cached dead/deleted kids" do
     import_story_with_one_comment
     described_class.new({ "id" => 299, "type" => "comment", "dead" => true }).sync!

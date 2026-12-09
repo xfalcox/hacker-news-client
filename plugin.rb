@@ -48,4 +48,9 @@ after_initialize do
     ids = ::HackerNewsClient::HotScorer.cached_ranked_ids
     ::HackerNewsClient::HotScorer.apply!(ids) if ids.any?
   end
+
+  on(:before_post_process_cooked) do |doc, post|
+    next unless SiteSetting.hacker_news_client_enabled
+    ::HackerNewsClient::LinkRewriter.rewrite_cooked!(doc, post)
+  end
 end

@@ -83,7 +83,7 @@ module ::HackerNewsClient
     end
 
     def update_existing(post)
-      raw = HtmlToMarkdown.new(@item["text"].to_s).to_markdown
+      raw = LinkRewriter.rewrite_markdown(HtmlToMarkdown.new(@item["text"].to_s).to_markdown)
       return if raw.blank?
       return if raw.strip == post.raw.to_s.strip
 
@@ -126,7 +126,7 @@ module ::HackerNewsClient
         return
       end
 
-      raw = HtmlToMarkdown.new(@item["text"].to_s).to_markdown
+      raw = LinkRewriter.rewrite_markdown(HtmlToMarkdown.new(@item["text"].to_s).to_markdown)
       if raw.blank?
         self.class.mark_skipped!(@item["id"], ttl: DEAD_OR_BLANK_SKIP_TTL)
         Rails.logger.debug("HackerNewsClient: skipped HN #{@item["id"]} with blank text")
