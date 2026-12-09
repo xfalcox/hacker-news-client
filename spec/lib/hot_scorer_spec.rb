@@ -37,13 +37,38 @@ RSpec.describe ::HackerNewsClient::HotScorer do
       expect(TopicHotScore.find_by(topic_id: topic_a.id).score).to eq(described_class::BASE_SCORE)
     end
 
-    it "zeros previously-scored topics that fall off the list" do
+    it "zeros previously-scored topics from any rank that fall off the list" do
       TopicHotScore.create!(topic_id: topic_a.id, score: described_class::BASE_SCORE)
+      TopicHotScore.create!(topic_id: topic_c.id, score: described_class::BASE_SCORE - 5)
 
       described_class.apply!([200])
 
       expect(TopicHotScore.find_by(topic_id: topic_a.id).score).to eq(0)
+      expect(TopicHotScore.find_by(topic_id: topic_c.id).score).to eq(0)
       expect(TopicHotScore.find_by(topic_id: topic_b.id).score).to eq(described_class::BASE_SCORE)
+    end
+
+    it "skips cache rebuild and row updates when scores have not changed" do
+      described_class.apply!([200, 100, 300])
+      original_updated_at = TopicHotScore.find_by(topic_id: topic_a.id).updated_at
+
+      allow(TopicHotScore).to receive(:recreate_hottest_topic_ids_cache)
+      freeze_time(1.minute.from_now) { described_class.apply!([200, 100, 300]) }
+
+      expect(TopicHotScore).not_to have_received(:recreate_hottest_topic_ids_cache)
+      expect(TopicHotScore.find_by(topic_id: topic_a.id).updated_at).to eq_time(original_updated_at)
+    end
+
+    it "reuses a preloaded hn_id_to_topic_id mapping without querying topic_custom_fields" do
+      mapping = { "100" => topic_a.id, "200" => topic_b.id }
+
+      queries = track_sql_queries { described_class.apply!([200, 100], hn_id_to_topic_id: mapping) }
+
+      expect(queries.select { |q| q.include?("topic_custom_fields") }).to be_empty
+      expect(TopicHotScore.find_by(topic_id: topic_b.id).score).to eq(described_class::BASE_SCORE)
+      expect(TopicHotScore.find_by(topic_id: topic_a.id).score).to eq(
+        described_class::BASE_SCORE - 1,
+      )
     end
 
     it "leaves topics with non-HN scores alone" do

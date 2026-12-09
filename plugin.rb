@@ -22,7 +22,6 @@ after_initialize do
   register_user_custom_field_type("hn_username", :string)
 
   ::NestedReplies::Sort.singleton_class.prepend(::HackerNewsClient::Sort::Extension)
-  ::NestedReplies::TreeLoader.prepend(::HackerNewsClient::Sort::TreeLoaderExtension)
   ::NestedTopicsController.prepend(::HackerNewsClient::NestedTopicsControllerExtension)
 
   # Extend the core enum so `nested_replies_default_sort = "hn_rank"` validates.
@@ -48,5 +47,10 @@ after_initialize do
     next unless SiteSetting.hacker_news_client_enabled
     ids = ::HackerNewsClient::HotScorer.cached_ranked_ids
     ::HackerNewsClient::HotScorer.apply!(ids) if ids.any?
+  end
+
+  on(:before_post_process_cooked) do |doc, post|
+    next unless SiteSetting.hacker_news_client_enabled
+    ::HackerNewsClient::LinkRewriter.rewrite_cooked!(doc, post)
   end
 end

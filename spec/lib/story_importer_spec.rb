@@ -211,8 +211,185 @@ RSpec.describe ::HackerNewsClient::StoryImporter do
       Jobs::HackerNewsClient::SyncItem.jobs.length
     }.by(1)
 
-    enqueued_id = Jobs::HackerNewsClient::SyncItem.jobs.last["args"].first["hn_id"]
-    expect(enqueued_id).to eq(101)
+    enqueued_args = Jobs::HackerNewsClient::SyncItem.jobs.last["args"].first
+    expect(enqueued_args["hn_id"]).to eq(101)
+    expect(enqueued_args["rank"]).to eq(0)
+  end
+
+  it "only enqueues ProcessPost for comments with onebox candidates" do
+    stub_firebase_item(
+      hn_id,
+      {
+        "id" => hn_id,
+        "type" => "story",
+        "by" => "pg",
+        "title" => "Ask HN: anything?",
+        "text" => "<p>Plain text OP</p>",
+        "time" => 1_600_000_000,
+        "kids" => [101, 102],
+      },
+    )
+    stub_algolia_tree(
+      hn_id,
+      {
+        "id" => hn_id,
+        "children" => [
+          {
+            "id" => 101,
+            "author" => "alice",
+            "text" => "<p>Plain comment without links</p>",
+            "created_at_i" => 1_600_000_100,
+            "children" => [],
+          },
+          {
+            "id" => 102,
+            "author" => "bob",
+            "text" => "<p>https://example.com/linked-from-comment</p>",
+            "created_at_i" => 1_600_000_200,
+            "children" => [],
+          },
+        ],
+      },
+    )
+
+    described_class.new(hn_id).import!
+
+    plain_comment = ::HackerNewsClient::Lookup.post_for(101)
+    linked_comment = ::HackerNewsClient::Lookup.post_for(102)
+    processed_ids = Jobs::ProcessPost.jobs.map { |j| j["args"].first["post_id"] }
+
+    expect(processed_ids).not_to include(plain_comment.id)
+    expect(processed_ids).to include(linked_comment.id)
+  end
+
+  it "preloads existing authors and caches repeat authors within an import" do
+    ::HackerNewsClient::UserImporter.find_or_create_for_hn("alice")
+    ::HackerNewsClient::UserImporter.find_or_create_for_hn("bob")
+
+    stub_firebase_item(
+      hn_id,
+      {
+        "id" => hn_id,
+        "type" => "story",
+        "by" => "alice",
+        "title" => "Top story",
+        "url" => "https://example.com",
+        "time" => 1_600_000_000,
+        "kids" => [101, 102, 103],
+      },
+    )
+    stub_algolia_tree(
+      hn_id,
+      {
+        "id" => hn_id,
+        "children" => [
+          {
+            "id" => 101,
+            "author" => "alice",
+            "text" => "OP replies",
+            "created_at_i" => 1_600_000_100,
+            "children" => [],
+          },
+          {
+            "id" => 102,
+            "author" => "bob",
+            "text" => "Bob first comment",
+            "created_at_i" => 1_600_000_150,
+            "children" => [],
+          },
+          {
+            "id" => 103,
+            "author" => "bob",
+            "text" => "Bob second comment",
+            "created_at_i" => 1_600_000_200,
+            "children" => [],
+          },
+        ],
+      },
+    )
+
+    queries = track_sql_queries { described_class.new(hn_id).import! }
+
+    ucf_lookup_queries =
+      queries.select { |q| q.include?("user_custom_fields") && q.include?("hn_username") }
+    # 1 lookup for story author + 1 bulk preload for remaining tree authors
+    expect(ucf_lookup_queries.size).to eq(2)
+  end
+
+  it "marks blank/dead Algolia comments skipped so ItemSyncer does not re-enqueue them" do
+    stub_firebase_item(
+      hn_id,
+      {
+        "id" => hn_id,
+        "type" => "story",
+        "by" => "pg",
+        "title" => "Top story",
+        "url" => "https://example.com",
+        "time" => 1_600_000_000,
+        "kids" => [101],
+      },
+    )
+    stub_algolia_tree(
+      hn_id,
+      {
+        "id" => hn_id,
+        "children" => [{ "id" => 101, "author" => nil, "text" => nil, "children" => [] }],
+      },
+    )
+
+    described_class.new(hn_id).import!
+
+    expect(::HackerNewsClient::ItemSyncer.skipped_ids([101])).to include("101")
+  end
+
+  it "rewrites links to mirrored HN stories/comments in story text and comments while keeping the OP footer" do
+    prior_topic = Fabricate(:topic, title: "Prior Discussion")
+    prior_topic.custom_fields["hn_id"] = "777"
+    prior_topic.save_custom_fields
+    prior_comment = Fabricate(:post, topic: prior_topic, post_number: 2, reply_to_post_number: 1)
+    prior_comment.custom_fields["hn_id"] = "778"
+    prior_comment.save_custom_fields
+
+    stub_firebase_item(
+      hn_id,
+      {
+        "id" => hn_id,
+        "type" => "story",
+        "by" => "pg",
+        "title" => "Ask HN: follow-up",
+        "text" =>
+          '<p>Follow-up to <a href="https://news.ycombinator.com/item?id=777">https://news.ycombinator.com/item?id=777</a></p>',
+        "time" => 1_600_000_000,
+        "kids" => [101],
+      },
+    )
+    stub_algolia_tree(
+      hn_id,
+      {
+        "id" => hn_id,
+        "children" => [
+          {
+            "id" => 101,
+            "author" => "alice",
+            "text" =>
+              '<p>See <a href="https://news.ycombinator.com/item?id=778">https://news.ycombinator.com/item?id=778</a></p>',
+            "created_at_i" => 1_600_000_100,
+            "children" => [],
+          },
+        ],
+      },
+    )
+
+    op = described_class.new(hn_id).import!
+    comment = ::HackerNewsClient::Lookup.post_for(101)
+
+    expect(op.raw).to include("[#{prior_topic.relative_url}](#{prior_topic.relative_url})")
+    expect(op.raw).to include(
+      "[Discuss on Hacker News](https://news.ycombinator.com/item?id=#{hn_id})",
+    )
+    expect(comment.raw).to include(
+      "[#{prior_topic.relative_url(prior_comment.post_number)}](#{prior_topic.relative_url(prior_comment.post_number)})",
+    )
   end
 
   it "repairs missing comments when the topic already exists" do
@@ -282,7 +459,7 @@ RSpec.describe ::HackerNewsClient::StoryImporter do
     existing_post = Fabricate(:post)
 
     allow(::HackerNewsClient::Lookup).to receive(:post_for).and_call_original
-    allow(::HackerNewsClient::Lookup).to receive(:post_for).with(101).and_return(nil, existing_post)
+    allow(::HackerNewsClient::Lookup).to receive(:post_for).with(101).and_return(existing_post)
 
     expect { described_class.new(hn_id).import! }.to change { Post.count }.by(1)
     expect(::HackerNewsClient::Lookup.post_for(101)).to eq(existing_post)

@@ -9,6 +9,10 @@ RSpec.describe ::Jobs::HackerNewsClient::FetchArticle do
     allow(::HackerNewsClient::ArticleEmbedder).to receive(:embed!)
   end
 
+  it "runs on the low queue" do
+    expect(described_class.sidekiq_options["queue"]).to eq("low")
+  end
+
   it "delegates to ArticleEmbedder for the topic" do
     described_class.new.execute(topic_id: topic.id)
     expect(::HackerNewsClient::ArticleEmbedder).to have_received(:embed!).with(topic)

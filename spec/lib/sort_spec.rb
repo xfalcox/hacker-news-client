@@ -26,11 +26,7 @@ RSpec.describe ::HackerNewsClient::Sort do
   describe "SQL ordering" do
     it "supports a posts table alias for custom and core sorts" do
       %w[hn_rank old].each do |algorithm|
-        order =
-          ::NestedReplies::Sort.sql_order_expression(
-            algorithm,
-            posts_table: "children"
-          )
+        order = ::NestedReplies::Sort.sql_order_expression(algorithm, posts_table: "children")
         ordered =
           Post
             .unscoped
@@ -69,18 +65,10 @@ RSpec.describe ::HackerNewsClient::Sort do
       hot_scores = { a.id => [30, 30], b.id => [20, 20], c.id => [10, 10] }
 
       expect(
-        ::NestedReplies::Sort.sort_in_memory(
-          posts,
-          "hn_rank",
-          hot_scores: hot_scores
-        ).map(&:id)
+        ::NestedReplies::Sort.sort_in_memory(posts, "hn_rank", hot_scores: hot_scores).map(&:id),
       ).to eq([b.id, c.id, a.id])
       expect(
-        ::NestedReplies::Sort.sort_in_memory(
-          posts,
-          "hot",
-          hot_scores: hot_scores
-        ).map(&:id)
+        ::NestedReplies::Sort.sort_in_memory(posts, "hot", hot_scores: hot_scores).map(&:id),
       ).to eq([a.id, b.id, c.id])
     end
 
@@ -93,10 +81,7 @@ RSpec.describe ::HackerNewsClient::Sort do
     it "loads ranks in a single query (no N+1 over custom_fields)" do
       posts = topic.posts.to_a # custom_fields not preloaded
 
-      queries =
-        track_sql_queries do
-          ::NestedReplies::Sort.sort_in_memory(posts, "hn_rank")
-        end
+      queries = track_sql_queries { ::NestedReplies::Sort.sort_in_memory(posts, "hn_rank") }
 
       pcf_queries = queries.select { |q| q.include?("post_custom_fields") }
       expect(pcf_queries.size).to eq(1)
@@ -106,14 +91,9 @@ RSpec.describe ::HackerNewsClient::Sort do
       posts = topic.posts.to_a
       ::HackerNewsClient::Sort.preload_ranks(posts)
 
-      queries =
-        track_sql_queries do
-          ::NestedReplies::Sort.sort_in_memory(posts, "hn_rank")
-        end
+      queries = track_sql_queries { ::NestedReplies::Sort.sort_in_memory(posts, "hn_rank") }
 
-      expect(
-        queries.select { |q| q.include?("post_custom_fields") }
-      ).to be_empty
+      expect(queries.select { |q| q.include?("post_custom_fields") }).to be_empty
     end
   end
 
@@ -123,49 +103,41 @@ RSpec.describe ::HackerNewsClient::Sort do
       b.update!(reply_to_post_number: a.post_number)
       c.update!(reply_to_post_number: a.post_number)
       unranked.update!(reply_to_post_number: a.post_number)
-      loader =
-        ::NestedReplies::TreeLoader.new(topic: topic, guardian: Guardian.new)
+      loader = ::NestedReplies::TreeLoader.new(topic: topic, guardian: Guardian.new)
 
+      expect(loader.flat_descendants_scope(a.post_number, sort: "hn_rank").pluck(:id)).to eq(
+        [b.id, c.id, unranked.id],
+      )
       expect(
-        loader.flat_descendants_scope(a.post_number, sort: "hn_rank").pluck(:id)
-      ).to eq([b.id, c.id, unranked.id])
-      expect(
-        loader.flat_descendants_scope(
-          a.post_number,
-          sort: "hn_rank",
-          offset: 1,
-          limit: 1
-        ).pluck(:id)
+        loader.flat_descendants_scope(a.post_number, sort: "hn_rank", offset: 1, limit: 1).pluck(
+          :id,
+        ),
       ).to eq([c.id])
     end
 
-    it "preloads hn_rank so a full tree render avoids per-group rank queries" do
+    it "does not issue extra hn_rank custom_fields preloads during tree loading" do
       parent = Fabricate(:post, topic: topic, reply_to_post_number: nil)
-      5.times do |i|
-        child =
-          Fabricate(
-            :post,
-            topic: topic,
-            reply_to_post_number: parent.post_number
-          )
-        child.custom_fields["hn_rank"] = i.to_s
-        child.save_custom_fields
-      end
-
-      loader =
-        ::NestedReplies::TreeLoader.new(topic: topic, guardian: Guardian.new)
-
-      queries =
-        track_sql_queries do
-          loader.batch_preload_tree([parent], "hn_rank", max_depth: 3)
+      children =
+        5.times.map do |i|
+          child = Fabricate(:post, topic: topic, reply_to_post_number: parent.post_number)
+          child.custom_fields["hn_rank"] = (4 - i).to_s
+          child.save_custom_fields
+          child
         end
 
-      # The hn_rank SQL ordering uses a correlated subquery (unquoted
-      # `FROM post_custom_fields`); the association preload is the only query
-      # that selects directly `FROM "post_custom_fields"`.
-      preload_queries =
-        queries.select { |q| q.include?('FROM "post_custom_fields"') }
-      expect(preload_queries.size).to be <= 1
+      loader = ::NestedReplies::TreeLoader.new(topic: topic, guardian: Guardian.new)
+
+      tree = nil
+      queries =
+        track_sql_queries { tree = loader.batch_preload_tree([parent], "hn_rank", max_depth: 3) }
+
+      # Ordering happens in SQL via HN_RANK_SQL (unquoted `FROM post_custom_fields`);
+      # tree hydration should not issue extra `FROM "post_custom_fields"` preload queries.
+      preload_queries = queries.select { |q| q.include?('FROM "post_custom_fields"') }
+      expect(preload_queries).to be_empty
+      expect(tree[:children_map][parent.post_number].map(&:id)).to eq(
+        children.reverse.first(NestedReplies::TreeLoader::PRELOAD_CHILDREN_PER_PARENT).map(&:id),
+      )
     end
   end
 end

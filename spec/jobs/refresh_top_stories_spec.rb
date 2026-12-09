@@ -24,6 +24,18 @@ RSpec.describe ::Jobs::HackerNewsClient::RefreshTopStories do
     expect(enqueued_ids).to contain_exactly(10, 30)
   end
 
+  it "checks existing stories in a single bulk query without N+1" do
+    stub_request(:get, "https://hacker-news.firebaseio.com/v0/topstories.json").to_return(
+      status: 200,
+      body: (1..20).to_a.to_json,
+    )
+
+    queries = track_sql_queries { described_class.new.execute(nil) }
+
+    tcf_queries = queries.select { |q| q.include?("topic_custom_fields") }
+    expect(tcf_queries.size).to eq(1)
+  end
+
   it "does nothing when the plugin is disabled" do
     SiteSetting.hacker_news_client_enabled = false
     expect { described_class.new.execute(nil) }.not_to change {
