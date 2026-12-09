@@ -24,10 +24,8 @@ module ::HackerNewsClient
 
     module_function
 
-    # Preload hn_rank for a batch of posts in one query so per-post
-    # custom_fields reads don't each hit the DB. No-op for posts that already
-    # have it preloaded (the tree loader extension does this for the whole
-    # level before sorting per parent group).
+    # Preload hn_rank for a batch of posts in one query so direct
+    # sort_in_memory callers don't trigger per-post custom_fields N+1 queries.
     def preload_ranks(posts)
       pending = posts.reject { |p| p.custom_field_preloaded?(HN_RANK) }
       Post.preload_custom_fields(pending, [HN_RANK]) if pending.present?
@@ -37,17 +35,6 @@ module ::HackerNewsClient
       post.custom_fields[HN_RANK].presence&.to_i || UNRANKED
     end
 
-    # Override NestedReplies::TreeLoader#load_posts_for_tree to preload hn_rank
-    # for the whole batch up front. Without this, the per-parent-group
-    # sort_in_memory calls would each issue their own query.
-    module TreeLoaderExtension
-      def load_posts_for_tree(scope)
-        posts = super
-        ::HackerNewsClient::Sort.preload_ranks(posts.to_a)
-        posts
-      end
-    end
-
     module Extension
       def valid?(algorithm)
         algorithm == ::HackerNewsClient::Sort::HN_RANK || super
@@ -55,12 +42,7 @@ module ::HackerNewsClient
 
       def sql_order_expression(algorithm, posts_table: "posts")
         if algorithm == ::HackerNewsClient::Sort::HN_RANK
-          return(
-            format(
-              ::HackerNewsClient::Sort::HN_RANK_SQL,
-              posts_table: posts_table
-            )
-          )
+          return(format(::HackerNewsClient::Sort::HN_RANK_SQL, posts_table: posts_table))
         end
         super
       end
@@ -68,11 +50,7 @@ module ::HackerNewsClient
       def sort_in_memory(posts, algorithm, hot_scores: nil)
         if algorithm == ::HackerNewsClient::Sort::HN_RANK
           ::HackerNewsClient::Sort.preload_ranks(posts)
-          return(
-            posts.sort_by do |p|
-              [::HackerNewsClient::Sort.rank_for(p), p.post_number]
-            end
-          )
+          return(posts.sort_by { |p| [::HackerNewsClient::Sort.rank_for(p), p.post_number] })
         end
         super
       end
